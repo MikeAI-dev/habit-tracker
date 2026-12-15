@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Serve Streak Keeper on localhost, plus the habit JSON store."""
 
+import hashlib
+import hmac
+import ipaddress
 import json
 import mimetypes
 import os
@@ -14,7 +17,9 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-HOST = os.environ.get("STREAK_KEEPER_HOST", "127.0.0.1")
+HOST = os.environ.get("STREAK_KEEPER_HOST", "127.0.0.1").strip()
+if HOST.startswith("[") and HOST.endswith("]"):
+    HOST = HOST[1:-1]
 PORT = int(os.environ.get("STREAK_KEEPER_PORT", "8787"))
 
 
@@ -39,6 +44,33 @@ mimetypes.add_type("application/manifest+json", ".webmanifest")
 mimetypes.add_type("image/svg+xml", ".svg")
 
 
+class StoreDamaged(Exception):
+    pass
+
+
+def configured_token():
+    raw = os.environ.get("STREAK_KEEPER_TOKEN")
+    if raw is None or raw.strip() == "":
+        return ""
+    return raw
+
+
+def host_is_loopback(host):
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def token_matches(presented, expected):
+    # Fixed-length digests, so the comparison does not leak the secret's length.
+    actual = hashlib.sha256(presented.encode("utf-8")).digest()
+    wanted = hashlib.sha256(expected.encode("utf-8")).digest()
+    return hmac.compare_digest(actual, wanted)
+
+
 def now_iso():
     dt = datetime.now(timezone.utc)
     return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
@@ -57,6 +89,19 @@ def parse_ts(value):
     return dt.astimezone(timezone.utc)
 
 
+def parse_rev(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def doc_rev(doc):
+    if not isinstance(doc, dict):
+        return 0
+    rev = parse_rev(doc.get("rev", 0))
+    return 0 if rev is None else rev
+
+
 def empty_store():
     return {"version": STORE_VERSION, "docs": {}, "updatedAt": now_iso()}
 
@@ -69,11 +114,56 @@ def read_store(path):
     return obj
 
 
+def quarantine_live():
+    # Rename the damaged file before any save. save_store rotates data.json onto the backup.
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    dest = os.path.join(DATA_DIR, "data.json.corrupt-%s" % stamp)
+    suffix = 2
+    while os.path.exists(dest):
+        dest = os.path.join(DATA_DIR, "data.json.corrupt-%s-%d" % (stamp, suffix))
+        suffix += 1
+    os.replace(DATA_PATH, dest)
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        pass
+    sys.stderr.write("streak-keeper: quarantined damaged habit store as %s\n" % dest)
+    return dest
+
+
+def restore_from_backup():
+    if os.path.exists(DATA_PATH):
+        raise StoreDamaged("damaged")
+    store = read_store(BAK_PATH)
+    save_store(store)
+    sys.stderr.write("streak-keeper: restored habit store from backup\n")
+    return store
+
+
 def load_store():
     if os.path.exists(DATA_PATH):
-        return read_store(DATA_PATH)
+        try:
+            return read_store(DATA_PATH)
+        except (OSError, ValueError):
+            quarantine_live()
+            if not os.path.exists(BAK_PATH):
+                sys.stderr.write("streak-keeper: no backup is available for the damaged habit store\n")
+                raise StoreDamaged("damaged")
+            try:
+                return restore_from_backup()
+            except StoreDamaged:
+                raise
+            except (OSError, ValueError):
+                sys.stderr.write("streak-keeper: backup habit store is unusable; damaged files were left in place\n")
+                raise StoreDamaged("damaged")
     if os.path.exists(BAK_PATH):
-        return read_store(BAK_PATH)
+        try:
+            return restore_from_backup()
+        except StoreDamaged:
+            raise
+        except (OSError, ValueError):
+            sys.stderr.write("streak-keeper: backup habit store is unusable; damaged files were left in place\n")
+            raise StoreDamaged("damaged")
     return empty_store()
 
 
@@ -119,35 +209,59 @@ def purge_tombstones(store):
 
 
 def ensure_store():
-    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
-    os.chmod(DATA_DIR, 0o700)
-    if not os.path.exists(DATA_PATH) and not os.path.exists(BAK_PATH):
+    with LOCK:
+        exists = os.path.exists(DATA_PATH) or os.path.exists(BAK_PATH)
+        os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+        os.chmod(DATA_DIR, 0o700)
+        if exists:
+            load_store()
+            return
         save_store(empty_store())
 
 
-def public_docs(store):
-    out = {}
+def conflict_body(current):
+    if not isinstance(current, dict):
+        return {"ok": False, "error": "stale", "rev": 0, "data": None, "deleted": False}
+    deleted = current.get("deleted") is True
+    data = None if deleted else current.get("data")
+    if not isinstance(data, dict):
+        data = None
+    return {"ok": False, "error": "stale", "rev": doc_rev(current), "data": data, "deleted": deleted}
+
+
+def public_state(store):
+    docs = {}
+    revs = {}
     for doc_id, doc in store["docs"].items():
         if not isinstance(doc, dict) or doc.get("deleted") is True:
             continue
         data = doc.get("data")
         if isinstance(data, dict):
-            out[doc_id] = data
-    return out
+            docs[doc_id] = data
+            revs[doc_id] = doc_rev(doc)
+    return docs, revs
 
 
-def apply_write(store, doc_id, updated, new_doc):
+def apply_write(store, doc_id, base_rev, new_data, deleting):
     purge_tombstones(store)
     current = store["docs"].get(doc_id)
-    if isinstance(current, dict):
-        current_ts = parse_ts(current.get("updatedAt"))
-        if current_ts is not None and updated < current_ts:
-            return False
-        if current.get("deleted") is True and new_doc.get("deleted") is not True:
-            return False
-    store["docs"][doc_id] = new_doc
-    store["updatedAt"] = now_iso()
-    return True
+    if not isinstance(current, dict):
+        current = None
+    if deleting and (current is None or current.get("deleted") is True):
+        return ("idempotent", doc_rev(current) if current is not None else 0)
+    if current is not None and current.get("deleted") is True:
+        return ("conflict", conflict_body(current))
+    current_rev = doc_rev(current) if current is not None else 0
+    if base_rev != current_rev:
+        return ("conflict", conflict_body(current))
+    next_rev = current_rev + 1
+    stamped = now_iso()
+    if deleting:
+        store["docs"][doc_id] = {"deleted": True, "rev": next_rev, "updatedAt": stamped}
+    else:
+        store["docs"][doc_id] = {"data": new_data, "rev": next_rev, "updatedAt": stamped}
+    store["updatedAt"] = stamped
+    return ("ok", next_rev)
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -181,6 +295,14 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(raw)
+
+    def authorized(self):
+        expected = configured_token()
+        if not expected:
+            return True
+        header = self.headers.get("Authorization", "")
+        presented = header[7:] if header.startswith("Bearer ") else ""
+        return token_matches(presented, expected)
 
     def read_json(self):
         length = self.headers.get("Content-Length")
@@ -220,6 +342,9 @@ class Handler(SimpleHTTPRequestHandler):
     def handle_api(self, method):
         self._sent = False
         try:
+            if not self.authorized():
+                self.send_json(401, {"ok": False, "error": "unauthorized"})
+                return
             self.dispatch_api(method)
         except Exception as exc:
             sys.stderr.write("streak-keeper api error: %s\n" % type(exc).__name__)
@@ -234,7 +359,8 @@ class Handler(SimpleHTTPRequestHandler):
         if method == "GET" and path == "/api/state":
             with LOCK:
                 store = load_store()
-            self.send_json(200, {"version": STORE_VERSION, "docs": public_docs(store), "serverTime": now_iso()})
+            docs, revs = public_state(store)
+            self.send_json(200, {"version": STORE_VERSION, "docs": docs, "revs": revs, "serverTime": now_iso()})
             return
         if path.startswith("/api/docs/") and method in ("PUT", "DELETE"):
             doc_id = self.doc_id()
@@ -247,25 +373,26 @@ class Handler(SimpleHTTPRequestHandler):
             body = self.read_json()
             if body is None:
                 return
-            updated = parse_ts(body.get("updatedAt"))
-            if updated is None:
-                self.send_json(400, {"ok": False, "error": "bad updatedAt"})
+            base_rev = parse_rev(body.get("baseRev"))
+            if base_rev is None:
+                self.send_json(400, {"ok": False, "error": "bad baseRev"})
                 return
             if method == "PUT":
                 data = body.get("data")
                 if not isinstance(data, dict):
                     self.send_json(400, {"ok": False, "error": "bad data"})
                     return
-                new_doc = {"data": data, "updatedAt": body["updatedAt"]}
             else:
-                new_doc = {"deleted": True, "updatedAt": body["updatedAt"]}
+                data = None
             with LOCK:
                 store = load_store()
-                if not apply_write(store, doc_id, updated, new_doc):
-                    self.send_json(409, {"ok": False, "error": "stale"})
+                outcome, info = apply_write(store, doc_id, base_rev, data, method == "DELETE")
+                if outcome == "conflict":
+                    self.send_json(409, info)
                     return
-                save_store(store)
-            self.send_json(200, {"ok": True, "updatedAt": body["updatedAt"]})
+                if outcome == "ok":
+                    save_store(store)
+            self.send_json(200, {"ok": True, "rev": info})
             return
         if path.startswith("/api/"):
             self.send_json(404, {"ok": False, "error": "not found"})
@@ -274,9 +401,22 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def main():
-    ensure_store()
+    if not host_is_loopback(HOST) and not configured_token():
+        sys.stderr.write(
+            "streak-keeper: refusing to start because STREAK_KEEPER_HOST is not a loopback address and STREAK_KEEPER_TOKEN is unset\n"
+        )
+        raise SystemExit(1)
+    try:
+        ensure_store()
+    except StoreDamaged:
+        sys.stderr.write("streak-keeper: habit store is damaged and the backup cannot be used\n")
+        raise SystemExit(1)
     handler = partial(Handler, directory=ROOT)
-    httpd = ThreadingHTTPServer((HOST, PORT), handler)
+    try:
+        httpd = ThreadingHTTPServer((HOST, PORT), handler)
+    except OSError as exc:
+        sys.stderr.write("streak-keeper: could not listen on %s:%s (%s)\n" % (HOST, PORT, exc.strerror or exc))
+        raise SystemExit(1)
     httpd.serve_forever()
 
 

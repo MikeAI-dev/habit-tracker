@@ -211,7 +211,7 @@ main { padding-block: 24px 64px; }
 .modal { background: var(--surface); border-radius: var(--radius); padding: 22px; width: min(420px, 100%); display: flex; flex-direction: column; gap: 16px; border: 1px solid var(--line); }
 .modal h2 { margin: 0; font-family: var(--font-display); }
 .field label { display: block; font-size: .85rem; font-weight: 600; margin-bottom: 6px; }
-.field input[type="text"] { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); font: inherit; }
+.field input[type="text"], .field input[type="password"] { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); font: inherit; }
 .swatches { display: flex; flex-wrap: wrap; gap: 8px; }
 .swatches label { width: 32px; height: 32px; border-radius: 50%; cursor: pointer; position: relative; }
 .swatches input { position: absolute; opacity: 0; inset: 0; cursor: pointer; }
@@ -328,6 +328,7 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
   state.saveError = null;
   state.saveState = "idle"; // idle | saving | saved | error
   state.savedAt = null;
+  state.tokenError = null;
 
   // ---------- dates ----------
   const pad = (n) => String(n).padStart(2, "0");
@@ -396,7 +397,9 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
     if (e && e.code === "storage") return "This browser won't let the tracker save (private mode or blocked storage). Use a normal window.";
     if (e && e.code === "permission-denied") return "Your cloud database refused the change. Check the security rules in your Firebase project.";
     if (e && e.code === "invalid_argument") return "That change couldn't be saved. Reload and try again.";
-    if (e && e.code === "stale") return "A newer copy of that habit is already saved. Reload to see it.";
+    if (e && e.code === "stale") return "Couldn't merge that change yet. It is still queued and will be retried.";
+    if (e && e.code === "deleted") return "That habit was deleted on the server, so this change was not saved.";
+    if (e && e.code === "unauthorized") return "This server needs its access token.";
     if (e && e.code === "unavailable") return "Couldn't reach the server. Your change is kept and will be retried.";
     return "Couldn't save just now. Check your connection and try again.";
   }
@@ -993,6 +996,15 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
         '<div class="backup-actions" style="justify-content:center"><button class="btn primary" onclick="location.reload()">Reload</button><button class="btn" data-action="sync-setup">Change Firebase config</button><button class="btn ghost" data-action="sync-off">Use this device only</button></div></section>';
       return;
     }
+    if (state.status === "server-auth") {
+      app.innerHTML = '<section class="empty signin"><h2>This server needs its access token</h2><p>The token is a shared secret for this one habit list, not a personal login. This page stores it in this browser. Anything that can run script here can read that stored token.</p>' +
+        (state.tokenError ? '<p class="err">' + esc(state.tokenError) + "</p>" : "") +
+        '<form id="token-form"><div class="field"><label for="server-token">Access token</label><input type="password" id="server-token" autocomplete="off" required></div>' +
+        '<div class="backup-actions" style="justify-content:center"><button type="submit" class="btn primary">Continue</button></div></form></section>';
+      const tokenInput = document.getElementById("server-token");
+      if (tokenInput) tokenInput.focus();
+      return;
+    }
     if (state.status === "server-error") {
       app.innerHTML = '<section class="empty signin"><h2>Can\'t reach your server</h2><p>This browser uses the server store, so it will not start a separate copy in this browser. Start the server, then reload.</p>' +
         '<div class="backup-actions" style="justify-content:center"><button class="btn primary" onclick="location.reload()">Reload</button></div></section>';
@@ -1046,6 +1058,24 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
     }
   });
   document.addEventListener("submit", (e) => {
+    if (e.target.id === "token-form") {
+      e.preventDefault();
+      const input = document.getElementById("server-token");
+      const token = input ? input.value.trim() : "";
+      if (!token) { state.tokenError = "Enter the access token."; render(); return; }
+      probeHealth(token).then((result) => {
+        if (result === "ok") {
+          if (!lsSet("sk-server-token", token)) { state.tokenError = "This browser won't save the token. Use a normal window."; render(); return; }
+          lsSet("sk-server-seen", "1");
+          location.reload();
+          return;
+        }
+        if (result === "unauthorized") { state.tokenError = "That token was rejected."; render(); return; }
+        state.tokenError = "Couldn't reach the server.";
+        render();
+      });
+      return;
+    }
     if (e.target.id === "sync-form") {
       e.preventDefault();
       const text = document.getElementById("firebase-config").value;
@@ -1093,23 +1123,62 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
   // ---------- data ----------
   const LOCAL_KEY = "streak-keeper-data-v1";
   const SERVER_DIRTY_KEY = "sk-server-dirty";
+  const SERVER_TOKEN_KEY = "sk-server-token";
   function readDirty() {
     try { const v = JSON.parse(lsGet(SERVER_DIRTY_KEY) || "{}"); return v && typeof v === "object" ? v : {}; }
     catch (e) { return {}; }
   }
   function writeDirtyMap(d) { lsSet(SERVER_DIRTY_KEY, JSON.stringify(d)); }
-  function probeHealth() {
+  function asStringList(value) {
+    const out = [];
+    if (!Array.isArray(value)) return out;
+    value.forEach((item) => { if (typeof item === "string" && out.indexOf(item) < 0) out.push(item); });
+    return out;
+  }
+  function blankPatch(baseRev) {
+    const rev = Number.isInteger(baseRev) && baseRev >= 0 ? baseRev : 0;
+    return { baseRev: rev, daysAdd: [], daysRemove: [], fields: null, del: false, replace: null, union: false, unionDays: [], skipIfPresent: false };
+  }
+  function normalizePatch(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const patch = blankPatch(raw.baseRev);
+    if (raw.op === "delete" || raw.del === true) { patch.del = true; return patch; }
+    if (raw.op === "put" && raw.data && typeof raw.data === "object" && !Array.isArray(raw.data)) { patch.replace = raw.data; return patch; }
+    patch.daysAdd = asStringList(raw.daysAdd);
+    patch.daysRemove = asStringList(raw.daysRemove);
+    if (raw.fields && typeof raw.fields === "object" && !Array.isArray(raw.fields)) patch.fields = raw.fields;
+    if (raw.replace && typeof raw.replace === "object" && !Array.isArray(raw.replace)) patch.replace = raw.replace;
+    patch.union = raw.union === true;
+    patch.unionDays = asStringList(raw.unionDays);
+    patch.skipIfPresent = raw.skipIfPresent === true;
+    return patch;
+  }
+  function readDirtyPatches() {
+    const raw = readDirty();
+    const out = {};
+    Object.keys(raw).forEach((id) => { const patch = normalizePatch(raw[id]); if (patch) out[id] = patch; });
+    return out;
+  }
+  function probeHealth(tokenOverride) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 1000);
-    return fetch("/api/health", { cache: "no-store", signal: ctrl.signal })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((j) => !!(j && j.ok === true))
-      .catch(() => false)
+    const headers = {};
+    const token = arguments.length ? tokenOverride : (lsGet(SERVER_TOKEN_KEY) || "");
+    if (token) headers.Authorization = "Bearer " + token;
+    return fetch("/api/health", { cache: "no-store", signal: ctrl.signal, headers: headers })
+      .then((r) => {
+        if (r.status === 401) return "unauthorized";
+        if (!r.ok) return "down";
+        return r.json().then((j) => (j && j.ok === true ? "ok" : "down"), () => "down");
+      })
+      .catch(() => "down")
       .finally(() => clearTimeout(timer));
   }
   function makeServerCol() {
     let docs = {};
-    let dirty = readDirty();
+    let serverDocs = {};
+    let serverRevs = {};
+    let dirty = readDirtyPatches();
     const listeners = [];
     let chain = Promise.resolve();
     let stopped = false;
@@ -1127,119 +1196,280 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
     function fail(e) { listeners.forEach((l) => { if (l.error) l.error(e); }); }
     function remember(id, entry) { dirty[id] = entry; writeDirtyMap(dirty); }
     function forget(id) { if (!dirty[id]) return; delete dirty[id]; writeDirtyMap(dirty); }
-    function overlay() {
-      Object.keys(dirty).forEach((id) => {
-        const d = dirty[id];
-        if (d.op === "delete") delete docs[id];
-        else docs[id] = d.data;
+    function knownRev(id) {
+      return Object.prototype.hasOwnProperty.call(serverRevs, id) && Number.isInteger(serverRevs[id]) && serverRevs[id] >= 0 ? serverRevs[id] : 0;
+    }
+    function patchIsEmpty(patch) {
+      const fieldCount = patch.fields ? Object.keys(patch.fields).length : 0;
+      return !patch.del && !patch.replace && !fieldCount && !patch.daysAdd.length && !patch.daysRemove.length;
+    }
+    function composeDays(patch, beforeDays, afterDays) {
+      const before = new Set(asStringList(beforeDays));
+      const after = new Set(asStringList(afterDays));
+      after.forEach((day) => {
+        if (before.has(day)) return;
+        patch.daysRemove = patch.daysRemove.filter((item) => item !== day);
+        if (patch.daysAdd.indexOf(day) < 0) patch.daysAdd.push(day);
       });
+      before.forEach((day) => {
+        if (after.has(day)) return;
+        patch.daysAdd = patch.daysAdd.filter((item) => item !== day);
+        if (patch.daysRemove.indexOf(day) < 0) patch.daysRemove.push(day);
+      });
+    }
+    function applyPatch(serverData, patch) {
+      if (patch.replace) return clone(patch.replace);
+      const base = serverData && typeof serverData === "object" ? clone(serverData) : {};
+      if (patch.fields) {
+        Object.keys(patch.fields).forEach((key) => {
+          if (key === "days") return;
+          base[key] = clone(patch.fields[key]);
+        });
+      }
+      if (patch.daysAdd.length || patch.daysRemove.length) {
+        const set = new Set(asStringList(base.days));
+        patch.daysAdd.forEach((day) => set.add(day));
+        patch.daysRemove.forEach((day) => set.delete(day));
+        base.days = Array.from(set).sort();
+      }
+      return base;
+    }
+    function overlay() {
+      docs = {};
+      Object.keys(serverDocs).forEach((id) => { docs[id] = clone(serverDocs[id]); });
+      Object.keys(dirty).forEach((id) => {
+        const patch = dirty[id];
+        if (!patch || patch.del) { delete docs[id]; return; }
+        docs[id] = applyPatch(serverDocs[id] || null, patch);
+      });
+    }
+    function showTokenPrompt() {
+      state.status = "server-auth";
+      state.tokenError = "That token was rejected. Enter it again.";
+      lsSet(SERVER_TOKEN_KEY, null);
+      render();
     }
     async function api(method, path, body) {
       const opt = { method: method, cache: "no-store", headers: {} };
+      const token = lsGet(SERVER_TOKEN_KEY) || "";
+      if (token) opt.headers.Authorization = "Bearer " + token;
       if (body !== undefined) { opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
       let r;
       try { r = await fetch(path, opt); }
       catch (e) { throw { code: "unavailable" }; }
       let j = null;
       try { j = await r.json(); } catch (e) { j = null; }
-      if (r.status === 409) throw { code: "stale", status: 409 };
+      if (r.status === 401) throw { code: "unauthorized", status: 401 };
+      if (r.status === 409) throw { code: "stale", status: 409, conflict: j || {} };
       if (!r.ok) throw { code: "save", status: r.status };
       return j;
     }
     function sleep(ms) { return new Promise((res) => setTimeout(res, ms)); }
-    async function attempt(method, id, body) {
+    async function attempt(method, path, body) {
       let last;
       for (let i = 0; i < 4; i++) {
-        try { return await api(method, "/api/docs/" + encodeURIComponent(id), body); }
+        try { return await api(method, path, body); }
         catch (e) {
           last = e;
-          if (e && (e.code === "stale" || e.status === 400)) break;
+          if (e && (e.code === "stale" || e.code === "unauthorized" || e.status === 400)) break;
           if (i < 3) await sleep(300 * Math.pow(2, i));
         }
       }
       throw last;
     }
+    function absorbConflict(id, patch, conflict) {
+      const deleted = !!(conflict && conflict.deleted);
+      const rev = conflict && Number.isInteger(conflict.rev) && conflict.rev >= 0 ? conflict.rev : 0;
+      if (deleted) {
+        delete serverDocs[id];
+        serverRevs[id] = rev;
+        return patch.del ? "done" : "impossible";
+      }
+      const data = conflict && conflict.data && typeof conflict.data === "object" && !Array.isArray(conflict.data) ? conflict.data : null;
+      if (data) serverDocs[id] = data;
+      else delete serverDocs[id];
+      serverRevs[id] = rev;
+      patch.baseRev = rev;
+      if (patch.skipIfPresent && data) return "done";
+      if (patch.union && patch.replace) {
+        const have = new Set(asStringList(data && data.days));
+        patch.daysAdd = asStringList(patch.replace.days).filter((day) => !have.has(day));
+        patch.daysRemove = [];
+        patch.fields = null;
+        patch.replace = null;
+        patch.union = false;
+        patch.unionDays = [];
+        if (!patch.daysAdd.length) return "done";
+      }
+      return "retry";
+    }
+    async function pushOne(id) {
+      let conflicts = 0;
+      while (dirty[id]) {
+        const patch = dirty[id];
+        if (patchIsEmpty(patch)) { forget(id); return; }
+        if (Object.prototype.hasOwnProperty.call(serverRevs, id) && Number.isInteger(serverRevs[id]) && serverRevs[id] >= 0) patch.baseRev = serverRevs[id];
+        const path = "/api/docs/" + encodeURIComponent(id);
+        try {
+          if (patch.del) {
+            await attempt("DELETE", path, { baseRev: patch.baseRev });
+            delete serverDocs[id];
+            delete serverRevs[id];
+            forget(id);
+            return;
+          }
+          const data = applyPatch(serverDocs[id] || null, patch);
+          const result = await attempt("PUT", path, { baseRev: patch.baseRev, data: data });
+          serverDocs[id] = data;
+          serverRevs[id] = result && Number.isInteger(result.rev) ? result.rev : patch.baseRev + 1;
+          forget(id);
+          return;
+        } catch (e) {
+          if (e && e.code === "unauthorized") { showTokenPrompt(); throw e; }
+          if (e && e.code === "stale") {
+            const outcome = absorbConflict(id, patch, e.conflict || {});
+            if (outcome === "done") { forget(id); return; }
+            if (outcome === "impossible") {
+              forget(id);
+              throw { code: "deleted", status: 409 };
+            }
+            remember(id, patch);
+            conflicts += 1;
+            if (conflicts >= 3) throw e;
+            continue;
+          }
+          throw e;
+        }
+      }
+    }
     async function flushDirty() {
       let err = null;
       for (const id of Object.keys(dirty)) {
-        const d = dirty[id];
-        try {
-          if (d.op === "delete") { await attempt("DELETE", id, { updatedAt: d.updatedAt }); delete docs[id]; }
-          else { await attempt("PUT", id, { data: d.data, updatedAt: d.updatedAt }); docs[id] = d.data; }
-          forget(id);
-        } catch (e) {
-          if (e && e.code === "stale") forget(id);
-          else { err = e; state.saveError = errMsg(e); }
+        try { await pushOne(id); }
+        catch (e) {
+          if (e && e.code === "unauthorized") throw e;
+          err = e;
+          state.saveError = errMsg(e);
         }
       }
+      overlay();
       if (!err && !Object.keys(dirty).length) { state.saveError = null; setSaveState("saved"); }
       else if (err) setSaveState("error");
     }
     async function pull() {
       const st = await api("GET", "/api/state");
-      docs = st && st.docs && typeof st.docs === "object" ? st.docs : {};
+      serverDocs = st && st.docs && typeof st.docs === "object" ? st.docs : {};
+      serverRevs = st && st.revs && typeof st.revs === "object" ? st.revs : {};
       await flushDirty();
       overlay();
       if (!Object.keys(dirty).length && state.saveState !== "saved") setSaveState("saved");
     }
-    async function commit(id, op, data) {
-      const updatedAt = new Date().toISOString();
-      if (op === "delete") delete docs[id];
-      else docs[id] = clone(data);
-      const entry = op === "delete" ? { op: "delete", updatedAt: updatedAt } : { op: "put", data: clone(docs[id]), updatedAt: updatedAt };
-      remember(id, entry);
+    async function runWrite(fn) {
       setSaveState("saving");
       try {
-        if (op === "delete") await attempt("DELETE", id, { updatedAt: updatedAt });
-        else await attempt("PUT", id, { data: entry.data, updatedAt: updatedAt });
-        forget(id);
+        await fn();
+        overlay();
         if (!Object.keys(dirty).length) { state.saveError = null; setSaveState("saved"); }
         emit();
       } catch (e) {
-        if (e && e.code === "stale") forget(id);
+        if (e && e.code === "unauthorized") throw e;
+        overlay();
+        emit();
         state.saveError = errMsg(e);
         setSaveState("error");
         render();
         throw e;
       }
     }
+    async function commitReplace(id, data, opts) {
+      const patch = blankPatch(knownRev(id));
+      patch.replace = clone(data);
+      if (opts && opts.union) { patch.union = true; patch.unionDays = asStringList(data && data.days); }
+      if (opts && opts.skipIfPresent) patch.skipIfPresent = true;
+      remember(id, patch);
+      overlay();
+      await runWrite(() => pushOne(id));
+    }
+    async function commitUpdate(id, partial) {
+      if (!docs[id] && !(dirty[id] && !dirty[id].del)) throw { code: "invalid_argument" };
+      const patch = dirty[id] && !dirty[id].del ? dirty[id] : blankPatch(knownRev(id));
+      if (patch.replace) {
+        patch.replace = Object.assign({}, clone(patch.replace), clone(partial));
+        if (Object.prototype.hasOwnProperty.call(partial, "days")) { patch.daysAdd = []; patch.daysRemove = []; }
+      } else if (docs[id]) {
+        if (Object.prototype.hasOwnProperty.call(partial, "days")) composeDays(patch, docs[id].days, partial.days);
+        const fields = {};
+        let any = false;
+        Object.keys(partial).forEach((key) => {
+          if (key === "days") return;
+          fields[key] = clone(partial[key]);
+          any = true;
+        });
+        if (any) patch.fields = Object.assign({}, patch.fields || {}, fields);
+      }
+      remember(id, patch);
+      overlay();
+      await runWrite(() => pushOne(id));
+    }
+    async function commitDelete(id) {
+      const patch = blankPatch(knownRev(id));
+      patch.del = true;
+      remember(id, patch);
+      overlay();
+      await runWrite(() => pushOne(id));
+    }
     function schedule() { timer = setTimeout(tick, 10000); }
     async function tick() {
       if (stopped) return;
       if (document.visibilityState === "visible") {
-        try { await serialized(pull); emit(); }
-        catch (e) { state.saveError = errMsg(e); render(); }
+        try { await serialized(pull); if (state.status !== "server-auth") emit(); }
+        catch (e) {
+          if (!(e && e.code === "unauthorized")) { state.saveError = errMsg(e); render(); }
+        }
       }
       if (!stopped) schedule();
     }
     function onVis() {
       if (document.visibilityState !== "visible") return;
-      serialized(pull).then(emit).catch((e) => { state.saveError = errMsg(e); render(); });
+      serialized(pull).then(() => { if (state.status !== "server-auth") emit(); }).catch((e) => {
+        if (!(e && e.code === "unauthorized")) { state.saveError = errMsg(e); render(); }
+      });
     }
     const ready = serialized(pull);
     const rid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
     return {
       ready: ready,
+      hasDirty() { return Object.keys(dirty).length > 0; },
       doc(id) {
         id = id || rid();
         return {
           id: id,
-          set(d) { return serialized(() => commit(id, "put", d)); },
-          update(d) {
-            return serialized(async () => {
-              if (!docs[id]) throw { code: "invalid_argument" };
-              await commit(id, "put", Object.assign({}, docs[id], clone(d)));
-            });
-          },
+          set(d) { return serialized(() => commitReplace(id, d)); },
+          update(d) { return serialized(() => commitUpdate(id, d)); },
           get() { return serialized(async () => ({ exists: Object.prototype.hasOwnProperty.call(docs, id), data: () => docs[id] })); },
-          delete() { return serialized(() => commit(id, "delete")); },
+          delete() { return serialized(() => commitDelete(id)); },
         };
+      },
+      mergeLocal(id, local) {
+        return serialized(async () => {
+          if (id === "settings") {
+            if (serverDocs[id]) return;
+            await commitReplace(id, local, { skipIfPresent: true });
+            return;
+          }
+          const cur = serverDocs[id];
+          if (!cur) { await commitReplace(id, local, { union: true }); return; }
+          const have = new Set(asStringList(cur.days));
+          const add = asStringList(local && local.days).filter((day) => !have.has(day));
+          if (!add.length) return;
+          await commitUpdate(id, { days: asStringList(cur.days).concat(add) });
+        });
       },
       onSnapshot(next, error) {
         listeners.push({ next: next, error: error });
         document.addEventListener("visibilitychange", onVis);
         window.addEventListener("focus", onVis);
-        serialized(pull).then(() => { if (stopped) return; emit(); schedule(); }).catch((e) => fail(e));
+        serialized(pull).then(() => { if (stopped || state.status === "server-auth") return; emit(); schedule(); }).catch((e) => fail(e));
         return () => {
           stopped = true;
           clearTimeout(timer);
@@ -1255,22 +1485,18 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
     const flag = "sk-server-copied";
     if (lsGet(flag)) return;
     const local = readLocal();
+    let blocked = false;
     for (const id of Object.keys(local)) {
-      const l = local[id];
-      if (!l || typeof l !== "object") continue;
-      const ref = col.doc(id);
-      const snap = await ref.get();
-      try {
-        if (!snap.exists) await ref.set(l);
-        else if (id !== "settings") {
-          const cur = snap.data() || {};
-          const days = Array.from(new Set([].concat(cur.days || [], l.days || []).filter((x) => typeof x === "string"))).sort();
-          if (days.length !== (cur.days || []).length) await ref.update({ days: days });
-        }
-      } catch (e) {
-        if (!(e && e.code === "stale")) throw e;
+      const item = local[id];
+      if (!item || typeof item !== "object") continue;
+      try { await col.mergeLocal(id, item); }
+      catch (e) {
+        if (e && e.code === "deleted") continue;
+        blocked = true;
+        break;
       }
     }
+    if (blocked || (col.hasDirty && col.hasDirty())) return;
     lsSet(flag, "1");
   }
   function readLocal() { try { const v = JSON.parse(lsGet(LOCAL_KEY) || "{}"); return v && typeof v === "object" ? v : {}; } catch (e) { return {}; } }
@@ -1361,6 +1587,7 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
   function subscribe() {
     const slowTimer = setTimeout(() => { if (state.status === "loading") { state.status = "slow"; render(); } }, 10000);
     unsubscribe = col.onSnapshot((snap) => {
+      if (state.status === "server-auth") return;
       const localAll = new Map(state.habits.concat(state.trash).map((h) => [h.id, h]));
       const next = [];
       for (const d of snap.docs) {
@@ -1387,6 +1614,13 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
       render();
     }, (err) => {
       clearTimeout(slowTimer);
+      if (err && err.code === "unauthorized") {
+        state.status = "server-auth";
+        state.tokenError = "That token was rejected. Enter it again.";
+        lsSet(SERVER_TOKEN_KEY, null);
+        render();
+        return;
+      }
       if (err && err.code === "permission-denied") { state.status = "cloud-error"; state.cloudError = "Your Firebase database refused access. Make sure you published the security rules from the README."; render(); return; }
       state.status = state.habits.length ? "ready" : "cloud-error";
       render();
@@ -1397,13 +1631,25 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
   async function start() {
     if (MODE !== "cloud") {
       const up = await probeHealth();
-      if (up) {
+      if (up === "ok") {
         lsSet("sk-server-seen", "1");
         storeMode = "server";
         col = makeServerCol();
         try { await col.ready; await copyLocalToServer(); }
-        catch (e) { toast("Couldn't copy this device's habits to the server yet. They're still saved in this browser."); }
+        catch (e) {
+          if (e && e.code === "unauthorized") return;
+          if (state.status === "server-auth") return;
+          toast("Couldn't copy this device's habits to the server yet. They're still saved in this browser.");
+        }
+        if (state.status === "server-auth") return;
         subscribe();
+        return;
+      }
+      if (up === "unauthorized") {
+        state.status = "server-auth";
+        state.tokenError = lsGet(SERVER_TOKEN_KEY) ? "That token was rejected. Enter it again." : "";
+        if (lsGet(SERVER_TOKEN_KEY)) lsSet(SERVER_TOKEN_KEY, null);
+        render();
         return;
       }
       if (lsGet("sk-server-seen")) {

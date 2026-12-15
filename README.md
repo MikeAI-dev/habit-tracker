@@ -17,6 +17,10 @@ A simple, private habit tracker. Create the habits you want to build, check them
 
 It's a single web page (`index.html`) with no build step and no server, so it's easy to host and there's nothing to maintain.
 
+## Optional: self-hosting
+
+The GitHub Pages app, and any other static copy, does not need a server. If you want one machine to store the habit list, see [deploy/README.md](deploy/README.md). That server is optional. It is single-user: anyone who can open it sees and edits the same habits.
+
 ---
 
 ## How to use it
