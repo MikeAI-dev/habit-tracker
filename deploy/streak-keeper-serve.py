@@ -8,6 +8,7 @@ import json
 import mimetypes
 import os
 import re
+import socket
 import sys
 import tempfile
 import threading
@@ -62,6 +63,23 @@ def host_is_loopback(host):
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def host_is_ipv6_literal(host):
+    try:
+        return isinstance(ipaddress.ip_address(host), ipaddress.IPv6Address)
+    except ValueError:
+        return False
+
+
+class ThreadingHTTPServerV6(ThreadingHTTPServer):
+    # The base server creates an AF_INET socket, which cannot bind an IPv6 literal.
+    address_family = socket.AF_INET6
+
+
+def make_http_server(host, port, handler):
+    server_cls = ThreadingHTTPServerV6 if host_is_ipv6_literal(host) else ThreadingHTTPServer
+    return server_cls((host, port), handler)
 
 
 def token_matches(presented, expected):
@@ -413,7 +431,7 @@ def main():
         raise SystemExit(1)
     handler = partial(Handler, directory=ROOT)
     try:
-        httpd = ThreadingHTTPServer((HOST, PORT), handler)
+        httpd = make_http_server(HOST, PORT, handler)
     except OSError as exc:
         sys.stderr.write("streak-keeper: could not listen on %s:%s (%s)\n" % (HOST, PORT, exc.strerror or exc))
         raise SystemExit(1)
